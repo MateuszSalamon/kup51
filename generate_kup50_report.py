@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import calendar
+import json
 import os
 import re
 import shutil
@@ -21,6 +22,7 @@ from urllib.parse import urlsplit
 
 
 CODE_DIRECTORY = Path("code")
+SECRETS_CONFIG_NAME = ".kup50-secrets.json"
 
 MONTH_NAMES = (
     "",
@@ -75,7 +77,7 @@ class Commit:
     subject: str
     log_order: int
     branches: tuple[str, ...]
-    merged_to_develop: bool
+    merged_to_integration: bool
     patch_id: str
 
 
@@ -99,6 +101,10 @@ class RepositoryAnalysis:
     integration_ref: str
     commits: tuple[Commit, ...]
     baselines: tuple[Baseline, ...]
+
+    @property
+    def integration_branch(self) -> str:
+        return self.integration_ref.rsplit("/", 1)[-1]
 
 
 def git(
@@ -145,8 +151,13 @@ def clean_remote_url(url: str) -> str:
     if "://" in url:
         parsed = urlsplit(url)
         authority = parsed.netloc
-        if parsed.scheme.lower() not in {"ssh", "git"} and "@" in authority:
-            authority = authority.rsplit("@", 1)[1]
+        if "@" in authority:
+            user_info, host = authority.rsplit("@", 1)
+            if parsed.scheme.lower() in {"ssh", "git"}:
+                username = user_info.split(":", 1)[0]
+                authority = f"{username}@{host}" if username else host
+            else:
+                authority = host
         path = parsed.path
         if "gerrit" in authority.casefold() and path.startswith("/a/"):
             path = path[2:]
@@ -164,6 +175,37 @@ def clean_remote_url(url: str) -> str:
         )
 
     return url
+
+
+def load_blocked_values(config_path: Path | None = None) -> tuple[str, ...]:
+    path = config_path or Path(__file__).resolve().parent / SECRETS_CONFIG_NAME
+    try:
+        raw_config = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ()
+    except (OSError, UnicodeError) as error:
+        raise Kup50Error(
+            "Nie można odczytać konfiguracji listy blokowanych wartości."
+        ) from error
+
+    try:
+        config = json.loads(raw_config)
+    except (json.JSONDecodeError, UnicodeError) as error:
+        raise Kup50Error(
+            "Nieprawidłowa konfiguracja listy blokowanych wartości (błędny JSON)."
+        ) from error
+
+    if (
+        not isinstance(config, dict)
+        or set(config) != {"blocked_values"}
+        or not isinstance(config["blocked_values"], list)
+        or any(not isinstance(value, str) or not value for value in config["blocked_values"])
+    ):
+        raise Kup50Error(
+            "Nieprawidłowa konfiguracja: wymagane jest pole blocked_values "
+            "z tablicą niepustych tekstów."
+        )
+    return tuple(config["blocked_values"])
 
 
 def read_remotes(repository: Path) -> tuple[Remote, ...]:
@@ -354,17 +396,26 @@ def select_integration_ref(repository: Path, remotes: Sequence[Remote]) -> str:
     preferred_remotes.extend(remote.name for remote in remotes)
 
     seen: set[str] = set()
+    ordered_remotes: list[str] = []
     for remote_name in preferred_remotes:
-        if remote_name in seen:
-            continue
-        seen.add(remote_name)
-        candidate = f"refs/remotes/{remote_name}/develop"
+        if remote_name not in seen:
+            seen.add(remote_name)
+            ordered_remotes.append(remote_name)
+
+    for branch in ("develop", "main", "master"):
+        for remote_name in ordered_remotes:
+            candidate = f"refs/remotes/{remote_name}/{branch}"
+            if candidate in refs:
+                return candidate
+
+        candidate = f"refs/heads/{branch}"
         if candidate in refs:
             return candidate
 
-    if "refs/heads/develop" in refs:
-        return "refs/heads/develop"
-    raise Kup50Error(f"Nie znaleziono gałęzi develop w repozytorium {repository}")
+    raise Kup50Error(
+        "Nie znaleziono żadnej z gałęzi develop, main ani master "
+        f"w repozytorium {repository}"
+    )
 
 
 def parse_commit_log(repository: Path, references: Sequence[str], year: int, month: int) -> list[Commit]:
@@ -426,7 +477,7 @@ def parse_commit_log(repository: Path, references: Sequence[str], year: int, mon
                 subject=subject,
                 log_order=log_order,
                 branches=(),
-                merged_to_develop=False,
+                merged_to_integration=False,
                 patch_id="",
             )
         )
@@ -544,6 +595,7 @@ def enrich_and_deduplicate_commits(
     commits: Sequence[Commit],
     integration_ref: str,
 ) -> tuple[Commit, ...]:
+    integration_branch = integration_ref.rsplit("/", 1)[-1]
     enriched: list[tuple[Commit, bool]] = []
     for commit in commits:
         branches = containing_branches(repository, commit.sha)
@@ -553,10 +605,10 @@ def enrich_and_deduplicate_commits(
             if branch not in branches:
                 branches = (*branches, branch)
         reachable = is_commit_reachable(repository, commit.sha, integration_ref)
-        merged_to_develop = (
+        merged_to_integration = (
             len(commit.parents) > 1
             and merge_info is not None
-            and merge_info[1].lower() == "develop"
+            and merge_info[1].lower() == integration_branch.lower()
             and reachable
         )
         patch_id = commit_patch_id(repository, commit)
@@ -573,7 +625,7 @@ def enrich_and_deduplicate_commits(
                     subject=commit.subject,
                     log_order=commit.log_order,
                     branches=tuple(sorted(set(branches))),
-                    merged_to_develop=merged_to_develop,
+                    merged_to_integration=merged_to_integration,
                     patch_id=patch_id,
                 ),
                 reachable,
@@ -624,10 +676,13 @@ def filter_owned_commits(commits: Sequence[Commit], identity: Identity) -> tuple
     )
 
 
-def commit_groups_by_branch(commits: Sequence[Commit]) -> dict[str, list[Commit]]:
+def commit_groups_by_branch(
+    commits: Sequence[Commit],
+    fallback_branch: str,
+) -> dict[str, list[Commit]]:
     grouped: dict[str, list[Commit]] = defaultdict(list)
     for commit in commits:
-        branches = commit.branches or ("develop",)
+        branches = commit.branches or (fallback_branch,)
         for branch in branches:
             grouped[branch].append(commit)
     return grouped
@@ -636,11 +691,18 @@ def commit_groups_by_branch(commits: Sequence[Commit]) -> dict[str, list[Commit]
 def build_baselines(
     repository_name: str,
     commits: Sequence[Commit],
+    integration_branch: str,
 ) -> tuple[Baseline, ...]:
     if not commits:
-        return (Baseline(repository=repository_name, branch="develop", commit=None),)
+        return (
+            Baseline(
+                repository=repository_name,
+                branch=integration_branch,
+                commit=None,
+            ),
+        )
 
-    grouped = commit_groups_by_branch(commits)
+    grouped = commit_groups_by_branch(commits, integration_branch)
     baselines: list[Baseline] = []
     for branch in sorted(grouped):
         branch_commits = sorted(grouped[branch], key=commit_sort_key)
@@ -722,12 +784,17 @@ def analyze_repository(
 
     commits = parse_commit_log(path, references, year, month)
     owned_commits = filter_owned_commits(commits, identity)
+    integration_branch = integration_ref.rsplit("/", 1)[-1]
     commits = enrich_and_deduplicate_commits(
         path,
         owned_commits,
         integration_ref,
     )
-    baselines = build_baselines(path.name, commits)
+    baselines = build_baselines(
+        path.name,
+        commits,
+        integration_branch,
+    )
 
     return RepositoryAnalysis(
         name=path.name,
@@ -793,11 +860,11 @@ def render_patch(repository: RepositoryAnalysis, year: int, month: int) -> str:
                 f"# Commit: {commit.sha}",
                 f"# Data: {format_commit_date(commit.authored_at)}",
                 f"# Opis: {commit.subject}",
-                f"# Gałęzie: {', '.join(commit.branches) if commit.branches else 'develop'}",
+                f"# Gałęzie: {', '.join(commit.branches) if commit.branches else repository.integration_branch}",
             ]
         )
-        if commit.merged_to_develop:
-            lines.append("# Scalono do: develop")
+        if commit.merged_to_integration:
+            lines.append(f"# Scalono do: {repository.integration_branch}")
         lines.append("#" * 80)
         patch = commit_diff(repository.path, commit).decode("utf-8", errors="replace")
         lines.append(patch.rstrip() if patch.strip() else "# Brak różnic w drzewie dla pierwszego rodzica.")
@@ -848,7 +915,8 @@ def render_report(
                 f"{index}. {analysis.name}",
                 f"   Gitea: {analysis.gitea_url}",
                 f"   Gerrit: {analysis.gerrit_url}",
-                f"   Gałąź integracyjna: {analysis.integration_ref.removeprefix('refs/remotes/').removeprefix('refs/heads/')}",
+                "   Gałąź integracyjna: "
+                f"{analysis.integration_ref.removeprefix('refs/remotes/').removeprefix('refs/heads/')}",
             ]
         )
 
@@ -869,7 +937,11 @@ def render_report(
         if analysis.commits:
             commit_items = []
             for commit in analysis.commits:
-                suffix = " [scalenie do develop]" if commit.merged_to_develop else ""
+                suffix = (
+                    f" [scalenie do {analysis.integration_branch}]"
+                    if commit.merged_to_integration
+                    else ""
+                )
                 commit_items.append(
                     f"[{commit.authored_at.date().isoformat()}] "
                     f"{commit.short_sha.ljust(8)} {commit.subject}{suffix}"
@@ -926,10 +998,8 @@ def write_outputs(
     analyses: Sequence[RepositoryAnalysis],
     year: int,
     month: int,
+    blocked_values: Sequence[str] = (),
 ) -> tuple[Path, Path, tuple[Path, ...]]:
-    output_directory.mkdir(parents=True, exist_ok=True)
-    patch_directory = output_directory / "patches"
-    patch_directory.mkdir(parents=True, exist_ok=True)
     generated = datetime.now().date()
     date_prefix = generated.isoformat()
     period = f"{year:04d}-{month:02d}"
@@ -939,6 +1009,26 @@ def write_outputs(
     patch_names = tuple(
         f"{date_prefix}-{analysis.name}-{period}.patch" for analysis in analyses
     )
+    output_names = (
+        report_name,
+        archive_name,
+        baseline_name,
+        *patch_names,
+    )
+
+    def validate_unblocked(value: str) -> None:
+        if any(blocked in value for blocked in blocked_values):
+            raise Kup50Error(
+                "Wykryto wartość z listy blokowanych w przygotowywanych danych "
+                "lub nazwie pliku; nie opublikowano wyników."
+            )
+
+    for output_name in output_names:
+        validate_unblocked(output_name)
+
+    output_directory.mkdir(parents=True, exist_ok=True)
+    patch_directory = output_directory / "patches"
+    patch_directory.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix=".kup50-", dir=output_directory) as temporary:
         staging = Path(temporary)
@@ -947,25 +1037,27 @@ def write_outputs(
         report_patch_names = list(patch_names)
 
         for analysis, patch_name in zip(analyses, patch_names, strict=True):
+            patch_content = render_patch(analysis, year, month)
+            validate_unblocked(patch_content)
             (staging / patch_name).write_text(
-                render_patch(analysis, year, month),
+                patch_content,
                 encoding="utf-8",
             )
 
         baseline_content = render_baseline_file(analyses, year, month, generated)
+        validate_unblocked(baseline_content)
         baseline_path.write_text(baseline_content, encoding="utf-8")
-        report_path.write_text(
-            render_report(
-                analyses,
-                year,
-                month,
-                generated,
-                [f"patches/{name}" for name in report_patch_names],
-                archive_name,
-                baseline_name,
-            ),
-            encoding="utf-8",
+        report_content = render_report(
+            analyses,
+            year,
+            month,
+            generated,
+            [f"patches/{name}" for name in report_patch_names],
+            archive_name,
+            baseline_name,
         )
+        validate_unblocked(report_content)
+        report_path.write_text(report_content, encoding="utf-8")
 
         archive_path = staging / archive_name
         with tarfile.open(archive_path, mode="w:gz") as archive:
@@ -1029,6 +1121,7 @@ def argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Generuje polską listę commitów, pliki zmian i archiwum KUP50. "
+            "Gałąź integracyjna jest wybierana w kolejności develop, main, master. "
             "Brak argumentu oznacza bieżący miesiąc."
         )
     )
@@ -1056,6 +1149,7 @@ def main() -> int:
         parser.error(str(error))
 
     script_directory = Path(__file__).resolve().parent
+    blocked_values = load_blocked_values(script_directory / SECRETS_CONFIG_NAME)
     repository_paths = discover_repository_paths(script_directory / CODE_DIRECTORY)
 
     git_executable = shutil.which("git")
@@ -1072,7 +1166,13 @@ def main() -> int:
         for path in repository_paths
     )
     output_directory = script_directory / f"{year:04d}" / f"{month:02d}"
-    report, archive, patches = write_outputs(output_directory, analyses, year, month)
+    report, archive, patches = write_outputs(
+        output_directory,
+        analyses,
+        year,
+        month,
+        blocked_values,
+    )
 
     print(f"Raport: {report}")
     for patch in patches:
